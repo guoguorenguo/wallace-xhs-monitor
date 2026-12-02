@@ -33,6 +33,7 @@ jobs:
           XHS_COOKIE: ${{ secrets.XHS_COOKIE }}
           XHS_USER_ID: ${{ secrets.XHS_USER_ID }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
         run: python monitor.py
 
       - name: Commit state
