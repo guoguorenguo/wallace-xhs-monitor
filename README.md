@@ -33,19 +33,59 @@ GitHub Actions 的定时任务最短 5 分钟一次，cron 没法直接写"每 4
 
 在仓库页面点 `Settings` → 左侧 `Secrets and variables` → `Actions` → `New repository secret`，依次添加：
 
-| 名称 | 值 |
-| --- | --- |
-| `XHS_COOKIE` | 你的小红书登录 Cookie（获取方法见下一节） |
-| `XHS_USER_ID` | 要监控的账号 ID（主页网址里 `/user/profile/` 后面那串 24 位字符） |
-| `DINGTALK_WEBHOOK` | 钉钉群机器人的 Webhook 完整地址 |
+| 名称 | 值 | 必填 |
+| --- | --- | --- |
+| `XHS_COOKIE` | 你的小红书登录 Cookie（获取方法见下一节） | 是 |
+| `XHS_USER_ID` | 要监控的账号 ID（主页网址里 `/user/profile/` 后面那串 24 位字符） | 是 |
+| `DINGTALK_WEBHOOK` | 钉钉群机器人的 Webhook 完整地址（获取方法见 3.1） | 是 |
+| `DINGTALK_SECRET` | 钉钉机器人的"加签"密钥，仅当机器人用的是加签方式时才填（获取方法见 3.1） | 否 |
+
+### 3.1 获取钉钉 Webhook 地址（两种方式都要看）
+
+钉钉机器人有两种安全设置方式，脚本两种都支持。请先看你的机器人用的是哪种：
+
+- **自定义关键词**：只需 `DINGTALK_WEBHOOK` 一个 Secret，关键词填 `华莱士`
+- **加签（签名校验）**：除了 `DINGTALK_WEBHOOK`，还要额外配 `DINGTALK_SECRET`，值是机器人的签名密钥（以 `SEC` 开头那串）。在钉钉群设置 → 智能群助手 → 点开你的机器人 → 安全设置里能看到"加签"的密钥，复制填进 `DINGTALK_SECRET`
+
+如果日志里出现 `errcode 310000 / 签名不匹配`，就是机器人用了加签但没配 `DINGTALK_SECRET`，按上面补上即可。
+
+如果群里已经有机器人且你有它的地址，直接复制填进 `DINGTALK_WEBHOOK` 即可（形如 `https://oapi.dingtalk.com/robot/send?access_token=xxxxxxxx`）。如果还没有，按下面新建：
+
+1. 打开钉钉，进入你要接收推送的那个群
+2. 点群聊右上角的 `...`（三个点）→ `群设置`
+3. 找到 `智能群助手`（有的版本叫 `群机器人`）→ 点右边的 `+` 或 `添加机器人`
+4. 选择 `自定义` 机器人（图标是个齿轮）→ 点 `添加`
+5. 填一个机器人名字，例如 `华莱士更新助手`
+6. 安全设置**选 `自定义关键词`**，填入 `华莱士`（脚本推送的标题里包含这三个字，才能通过校验）
+7. 点 `完成`，复制弹出的 Webhook 地址
+8. 回到 GitHub 的 Secret 页面，名称填 `DINGTALK_WEBHOOK`，Value 粘贴刚才复制的整段地址，点 `Add secret`
 
 ### 4. 获取小红书 Cookie
 
-1. 用 Chrome 浏览器登录小红书网页版：https://www.xiaohongshu.com
-2. 按 `F12` 打开开发者工具，点顶部的 `Network`（网络）标签
-3. 刷新页面，在请求列表里随便点一个发往 `xiaohongshu.com` 的请求
-4. 在右侧 `Headers`（标头）里找到 `Request Headers` 下的 `Cookie`，把整行值复制下来
-5. 粘贴到 `XHS_COOKIE` 这个 Secret 里
+**前提：必须先用 Chrome 登录网页版** https://www.xiaohongshu.com，没登录是找不到 Cookie 的。
+
+**方法一（最稳，推荐）：复制整条请求**
+
+1. 登录小红书后按 `F12` 打开开发者工具，点顶部 `Network`（网络）标签
+2. **保持开发者工具开着**，按 `F5` 刷新页面，这时请求列表才会出现内容
+3. 在列表顶部找名字为 `www.xiaohongshu.com`、Type 列显示 `Document` 的那一条，点它
+4. 右侧切到 `Headers`（标头）→ `Request Headers`，往下翻，找到 `Cookie` 一行
+   - 新版 Chrome 可能显示为 `Cookie: view source`，点一下 `view source` 才会展开完整值
+   - 如果看到的是 `Cookie: a1=xxx; web_session=xxx; ...`，直接复制冒号后面的整段
+5. 把复制到的整段粘贴到 `XHS_COOKIE` 这个 Secret 里（只要 `a1=...; web_session=...` 这串值，不要带 `Cookie:` 这个词）
+
+**方法二：Application 面板直接看**
+
+1. 开发者工具点 `Application`（应用）标签 → 左侧 `Storage` → `Cookies` → `https://www.xiaohongshu.com`
+2. 右边会列出所有 Cookie 名称，逐个点开复制 Value，按 `名称=值; 名称=值` 的格式拼接，例如：
+   ```
+   a1=19xxxxxxxxx; web_session=030037axxxxxxxxx; webId=xxxxxxxxx
+   ```
+3. 至少要有 `a1`、`web_session`、`webId` 这三项，缺了会抓取失败
+
+**如果 Request Headers 里根本看不到 Cookie 行**：多半是点错了请求——图片、CSS、JS 这类静态资源请求不带 Cookie，一定要点 `Document` 或 `Fetch/XHR` 类型的请求。
+
+**如果列表是空的**：确认是先打开 Network 再按 F5 刷新，顺序反了不会记录请求。
 
 注意：Cookie 一般几周到几个月会过期。过期后脚本会往钉钉群推一条"抓取失败"的提醒，届时按上面步骤重新抓一次 Cookie 更新 Secret 即可。
 

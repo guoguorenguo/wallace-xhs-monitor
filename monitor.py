@@ -5,9 +5,13 @@ Designed for GitHub Actions. State is persisted in state.json and committed
 back to the repository so it survives between scheduled runs.
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
@@ -57,8 +61,13 @@ def parse_cookie(cookie_string):
 
 
 def fetch_notes(cookie_string, user_id):
-    """Visit the profile page and collect notes from the user_posted API."""
+    """Visit the profile page and collect notes from the user_posted API.
+
+    Returns a tuple of (notes, diagnostics) where diagnostics explains why
+    nothing was collected, so failures are actionable.
+    """
     notes = []
+    diagnostics = {"api_calls": 0, "api_success": 0, "http_errors": []}
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
@@ -75,9 +84,16 @@ def fetch_notes(cookie_string, user_id):
         def on_response(response):
             if "/api/sns/web/v1/user_posted" not in response.url:
                 return
+            diagnostics["api_calls"] += 1
             try:
                 payload = response.json()
-                for item in payload.get("data", {}).get("items", []):
+                if response.status != 200:
+                    diagnostics["http_errors"].append(f"HTTP {response.status}: {str(payload)[:120]}")
+                    return
+                items = payload.get("data", {}).get("items", [])
+                if items:
+                    diagnostics["api_success"] += 1
+                for item in items:
                     note_id = item.get("note_id")
                     if not note_id:
                         continue
@@ -87,7 +103,7 @@ def fetch_notes(cookie_string, user_id):
                         "xsec_token": item.get("xsec_token", ""),
                     })
             except Exception as exc:
-                log(f"WARN could not parse user_posted response: {exc}")
+                diagnostics["http_errors"].append(f"parse error: {exc}")
 
         page.on("response", on_response)
 
@@ -96,16 +112,18 @@ def fetch_notes(cookie_string, user_id):
             page.wait_for_timeout(8000)
             page.mouse.wheel(0, 3000)
             page.wait_for_timeout(4000)
+            login_prompt = page.locator("text=登录").count()
+            if login_prompt:
+                diagnostics["login_prompt_visible"] = True
         except Exception as exc:
-            log(f"WARN navigation issue: {exc}")
+            diagnostics["navigation_error"] = str(exc)[:200]
         finally:
             browser.close()
 
-    # Deduplicate in case the API was captured more than once.
     unique = {}
     for note in notes:
         unique[note["note_id"]] = note
-    return list(unique.values())
+    return list(unique.values()), diagnostics
 
 
 def note_url(note):
@@ -129,7 +147,19 @@ def build_message(notes, user_id):
     return "\n".join(lines)
 
 
-def push_dingtalk(webhook, text):
+def build_signed_webhook(webhook, secret):
+    """Append timestamp+sign to a DingTalk webhook when '加签' security is used."""
+    if not secret:
+        return webhook
+    timestamp = str(round(time.time() * 1000))
+    string_to_sign = f"{timestamp}\n{secret}"
+    hmac_code = hmac.new(secret.encode("utf-8"), string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+    sign = urllib.parse.quote_plus(base64.b64encode(hmac_code).decode("utf-8"))
+    separator = "&" if "?" in webhook else "?"
+    return f"{webhook}{separator}timestamp={timestamp}&sign={sign}"
+
+
+def push_dingtalk(webhook, text, secret=""):
     payload = {
         "msgtype": "markdown",
         "markdown": {
@@ -137,7 +167,8 @@ def push_dingtalk(webhook, text):
             "text": text,
         },
     }
-    response = requests.post(webhook, json=payload, timeout=20)
+    target = build_signed_webhook(webhook, secret)
+    response = requests.post(target, json=payload, timeout=20)
     response.raise_for_status()
     result = response.json()
     if result.get("errcode") != 0:
@@ -149,6 +180,7 @@ def main():
     cookie = os.environ.get("XHS_COOKIE", "").strip()
     user_id = os.environ.get("XHS_USER_ID", "").strip()
     webhook = os.environ.get("DINGTALK_WEBHOOK", "").strip()
+    secret = os.environ.get("DINGTALK_SECRET", "").strip()
 
     missing = [name for name, value in (
         ("XHS_COOKIE", cookie), ("XHS_USER_ID", user_id), ("DINGTALK_WEBHOOK", webhook)
@@ -165,11 +197,16 @@ def main():
         return
 
     log("starting Xiaohongshu check")
-    notes = fetch_notes(cookie, user_id)
+    notes, diag = fetch_notes(cookie, user_id)
+    log(f"diagnostics: {diag}")
 
     if not notes:
-        push_dingtalk(webhook, "### 华莱士总部小红书更新提醒\n\n抓取失败：未读到笔记，可能是 Cookie 已过期，请更新 XHS_COOKIE。")
-        raise SystemExit("no notes fetched; cookie likely expired")
+        if diag.get("login_prompt_visible") or diag.get("api_calls", 0) == 0:
+            reason = "Cookie 已失效或账号 ID 不正确，请更新 XHS_COOKIE / XHS_USER_ID。"
+        else:
+            reason = f"接口已请求但未返回笔记，诊断：{diag}"
+        push_dingtalk(webhook, f"### 华莱士总部小红书更新提醒\n\n抓取失败：{reason}", secret)
+        raise SystemExit(f"no notes fetched; {reason}")
 
     seen = set(state.get("seen_ids", []))
     fresh = [note for note in notes if note["note_id"] not in seen]
@@ -177,12 +214,12 @@ def main():
     if not state["initialized"]:
         state.update({"last_run": now, "seen_ids": [n["note_id"] for n in notes], "initialized": True})
         save_state(state)
-        push_dingtalk(webhook, "### 华莱士总部小红书更新提醒\n\n监控已启动，后续检测到新笔记会自动推送。")
+        push_dingtalk(webhook, "### 华莱士总部小红书更新提醒\n\n监控已启动，后续检测到新笔记会自动推送。", secret)
         log(f"initialized with {len(notes)} existing notes")
         return
 
     if fresh:
-        push_dingtalk(webhook, build_message(fresh, user_id))
+        push_dingtalk(webhook, build_message(fresh, user_id), secret)
         log(f"found {len(fresh)} new note(s)")
     else:
         log("no new notes")
