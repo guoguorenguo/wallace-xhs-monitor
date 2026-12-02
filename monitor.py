@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 import urllib.parse
 from datetime import datetime
@@ -60,14 +61,37 @@ def parse_cookie(cookie_string):
     return cookies
 
 
-def fetch_notes(cookie_string, user_id):
+def describe_payload(payload):
+    """Summarize an API response shape without dumping sensitive content."""
+    if not isinstance(payload, dict):
+        return f"non-dict response: {str(payload)[:120]}"
+    data = payload.get("data")
+    info = {
+        "top_keys": list(payload.keys())[:10],
+        "success": payload.get("success"),
+        "msg": str(payload.get("msg", ""))[:80],
+    }
+    if isinstance(data, dict):
+        info["data_keys"] = list(data.keys())[:10]
+        items = data.get("items")
+        info["items_count"] = len(items) if isinstance(items, list) else "no-items-field"
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            info["first_item_keys"] = list(items[0].keys())[:12]
+    else:
+        info["data_type"] = type(data).__name__
+    return info
+
+
+def fetch_notes(cookie_string, user_id, profile_url=None):
     """Visit the profile page and collect notes from the user_posted API.
 
-    Returns a tuple of (notes, diagnostics) where diagnostics explains why
-    nothing was collected, so failures are actionable.
+    Falls back to scraping note cards from the DOM when the API returns no
+    items. Returns (notes, diagnostics) so failures are actionable.
     """
     notes = []
-    diagnostics = {"api_calls": 0, "api_success": 0, "http_errors": []}
+    diagnostics = {"api_calls": 0, "api_success": 0, "api_responses": [], "dom_notes": 0}
+
+    target_url = profile_url or PROFILE_URL.format(user_id=user_id)
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
@@ -87,10 +111,13 @@ def fetch_notes(cookie_string, user_id):
             diagnostics["api_calls"] += 1
             try:
                 payload = response.json()
+                diagnostics["api_responses"].append({
+                    "status": response.status,
+                    "shape": describe_payload(payload),
+                })
                 if response.status != 200:
-                    diagnostics["http_errors"].append(f"HTTP {response.status}: {str(payload)[:120]}")
                     return
-                items = payload.get("data", {}).get("items", [])
+                items = payload.get("data", {}).get("items", []) if isinstance(payload.get("data"), dict) else []
                 if items:
                     diagnostics["api_success"] += 1
                 for item in items:
@@ -103,18 +130,40 @@ def fetch_notes(cookie_string, user_id):
                         "xsec_token": item.get("xsec_token", ""),
                     })
             except Exception as exc:
-                diagnostics["http_errors"].append(f"parse error: {exc}")
+                diagnostics["api_responses"].append({"parse_error": str(exc)[:120]})
 
         page.on("response", on_response)
 
         try:
-            page.goto(PROFILE_URL.format(user_id=user_id), wait_until="domcontentloaded", timeout=60000)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(8000)
             page.mouse.wheel(0, 3000)
-            page.wait_for_timeout(4000)
-            login_prompt = page.locator("text=登录").count()
-            if login_prompt:
+            page.wait_for_timeout(3000)
+            page.mouse.wheel(0, 3000)
+            page.wait_for_timeout(3000)
+
+            diagnostics["final_url"] = page.url[:180]
+            diagnostics["page_title"] = page.title()[:80]
+            if page.locator("text=登录").count():
                 diagnostics["login_prompt_visible"] = True
+
+            # DOM fallback: note cards link to /explore/<id> or /discovery/item/<id>
+            if not notes:
+                hrefs = page.eval_on_selector_all(
+                    "a[href*='/explore/'], a[href*='/discovery/item/']",
+                    "els => els.map(e => e.getAttribute('href')).filter(Boolean)",
+                )
+                for href in hrefs:
+                    match = re.search(r"/(?:explore|discovery/item)/([0-9a-f]{24})", href)
+                    if not match:
+                        continue
+                    token_match = re.search(r"xsec_token=([^&]+)", href)
+                    notes.append({
+                        "note_id": match.group(1),
+                        "title": "无标题",
+                        "xsec_token": token_match.group(1) if token_match else "",
+                    })
+                diagnostics["dom_notes"] = len(notes)
         except Exception as exc:
             diagnostics["navigation_error"] = str(exc)[:200]
         finally:
@@ -181,6 +230,7 @@ def main():
     user_id = os.environ.get("XHS_USER_ID", "").strip()
     webhook = os.environ.get("DINGTALK_WEBHOOK", "").strip()
     secret = os.environ.get("DINGTALK_SECRET", "").strip()
+    profile_url = os.environ.get("XHS_PROFILE_URL", "").strip()
 
     missing = [name for name, value in (
         ("XHS_COOKIE", cookie), ("XHS_USER_ID", user_id), ("DINGTALK_WEBHOOK", webhook)
@@ -197,12 +247,14 @@ def main():
         return
 
     log("starting Xiaohongshu check")
-    notes, diag = fetch_notes(cookie, user_id)
+    notes, diag = fetch_notes(cookie, user_id, profile_url)
     log(f"diagnostics: {diag}")
 
     if not notes:
-        if diag.get("login_prompt_visible") or diag.get("api_calls", 0) == 0:
-            reason = "Cookie 已失效或账号 ID 不正确，请更新 XHS_COOKIE / XHS_USER_ID。"
+        if diag.get("login_prompt_visible"):
+            reason = "Cookie 已失效，请更新 XHS_COOKIE。"
+        elif diag.get("api_calls", 0) == 0:
+            reason = "未捕获到笔记接口，可能是账号 ID 不正确或页面结构变化，建议配置 XHS_PROFILE_URL。"
         else:
             reason = f"接口已请求但未返回笔记，诊断：{diag}"
         push_dingtalk(webhook, f"### 华莱士总部小红书更新提醒\n\n抓取失败：{reason}", secret)
