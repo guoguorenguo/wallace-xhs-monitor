@@ -73,13 +73,52 @@ def describe_payload(payload):
     }
     if isinstance(data, dict):
         info["data_keys"] = list(data.keys())[:10]
-        items = data.get("items")
-        info["items_count"] = len(items) if isinstance(items, list) else "no-items-field"
-        if isinstance(items, list) and items and isinstance(items[0], dict):
-            info["first_item_keys"] = list(items[0].keys())[:12]
+        notes = data.get("notes") if isinstance(data.get("notes"), list) else None
+        items = data.get("items") if isinstance(data.get("items"), list) else None
+        record_list = notes if notes is not None else items
+        info["notes_count"] = len(notes) if notes is not None else "no-notes-field"
+        info["items_count"] = len(items) if items is not None else "no-items-field"
+        if record_list and isinstance(record_list[0], dict):
+            first = record_list[0]
+            info["first_record_keys"] = list(first.keys())[:12]
+            card = first.get("note_card")
+            if isinstance(card, dict):
+                info["note_card_keys"] = list(card.keys())[:12]
     else:
         info["data_type"] = type(data).__name__
     return info
+
+
+def extract_note_records(payload):
+    """Read notes from either data.notes or data.items across API variants."""
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return []
+    records = data.get("notes")
+    if not isinstance(records, list):
+        records = data.get("items")
+    return records if isinstance(records, list) else []
+
+
+def record_to_note(record):
+    """Normalize a note record into {note_id, title, xsec_token}."""
+    if not isinstance(record, dict):
+        return None
+    card = record.get("note_card") if isinstance(record.get("note_card"), dict) else {}
+    note_id = record.get("note_id") or card.get("note_id") or record.get("id")
+    if not note_id:
+        return None
+    title = (
+        record.get("display_title")
+        or card.get("display_title")
+        or record.get("title")
+        or card.get("title")
+        or "无标题"
+    )
+    token = record.get("xsec_token") or card.get("xsec_token") or ""
+    return {"note_id": str(note_id), "title": str(title), "xsec_token": token}
 
 
 def fetch_notes(cookie_string, user_id, profile_url=None):
@@ -117,18 +156,13 @@ def fetch_notes(cookie_string, user_id, profile_url=None):
                 })
                 if response.status != 200:
                     return
-                items = payload.get("data", {}).get("items", []) if isinstance(payload.get("data"), dict) else []
-                if items:
+                records = extract_note_records(payload)
+                if records:
                     diagnostics["api_success"] += 1
-                for item in items:
-                    note_id = item.get("note_id")
-                    if not note_id:
-                        continue
-                    notes.append({
-                        "note_id": note_id,
-                        "title": item.get("display_title") or "无标题",
-                        "xsec_token": item.get("xsec_token", ""),
-                    })
+                for record in records:
+                    note = record_to_note(record)
+                    if note:
+                        notes.append(note)
             except Exception as exc:
                 diagnostics["api_responses"].append({"parse_error": str(exc)[:120]})
 
@@ -172,7 +206,10 @@ def fetch_notes(cookie_string, user_id, profile_url=None):
     unique = {}
     for note in notes:
         unique[note["note_id"]] = note
-    return list(unique.values()), diagnostics
+    result = list(unique.values())
+    diagnostics["note_count"] = len(result)
+    diagnostics["sample_titles"] = [n["title"][:30] for n in result[:3]]
+    return result, diagnostics
 
 
 def note_url(note):

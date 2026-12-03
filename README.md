@@ -37,6 +37,7 @@ GitHub Actions 的定时任务最短 5 分钟一次，cron 没法直接写"每 4
 | --- | --- | --- |
 | `XHS_COOKIE` | 你的小红书登录 Cookie（获取方法见下一节） | 是 |
 | `XHS_USER_ID` | 要监控的账号 ID（主页网址里 `/user/profile/` 后面那串 24 位字符） | 是 |
+| `XHS_PROFILE_URL` | 账号主页的完整链接，**强烈建议填**（获取方法见 4.1） | 否但推荐 |
 | `DINGTALK_WEBHOOK` | 钉钉群机器人的 Webhook 完整地址（获取方法见 3.1） | 是 |
 | `DINGTALK_SECRET` | 钉钉机器人的"加签"密钥，仅当机器人用的是加签方式时才填（获取方法见 3.1） | 否 |
 
@@ -89,6 +90,19 @@ GitHub Actions 的定时任务最短 5 分钟一次，cron 没法直接写"每 4
 
 注意：Cookie 一般几周到几个月会过期。过期后脚本会往钉钉群推一条"抓取失败"的提醒，届时按上面步骤重新抓一次 Cookie 更新 Secret 即可。
 
+### 4.1 获取完整主页链接（重要）
+
+小红书现在访问用户主页经常需要 `xsec_token` 这个参数，只填账号 ID 时接口会返回空数据（日志里表现为空但 `api_calls` 有值）。强烈建议把带 token 的完整链接填进 `XHS_PROFILE_URL`：
+
+1. 在小红书 App 里打开华莱士官方主页，点右上角分享 → 复制链接
+2. 把复制到的链接粘贴到浏览器地址栏打开，地址栏里会变成完整网址，形如：
+   ```
+   https://www.xiaohongshu.com/user/profile/5f8a2b3c...?xsec_token=ABxxx&xsec_source=pc_share
+   ```
+3. 把这条完整网址填进 `XHS_PROFILE_URL` 这个 Secret
+
+如果分享出来的是 `xhslink.cn/xxx` 短链，直接填进去也行，脚本会自动跟随跳转。
+
 ### 5. 获取账号 ID
 
 打开你要监控的华莱士官方小红书主页，网址形如：
@@ -110,6 +124,12 @@ https://www.xiaohongshu.com/user/profile/5f8a2b3c000000000101abc2
 如果钉钉群机器人设置的是"加签"安全方式，需要把签名密钥也配到脚本里；如果是"自定义关键词"，确保关键词包含"华莱士"三个字（脚本推送标题里已包含）。最简单的做法是建机器人时选"自定义关键词"并填 `华莱士`。
 
 ## 常见问题
+
+**账号明明更新了却没推送？**
+先看日志里的 `diagnostics`：
+- 如果 `api_success: 0` 但 `data_keys` 里是 `notes`——这是接口字段名的版本差异，脚本已兼容 `notes` 和 `items` 两种结构，把 `monitor.py` 更新到最新版即可
+- 如果 `dom_notes` 有值但标题全是"无标题"——说明走了 DOM 兜底，同样更新脚本让接口解析生效
+- 如果 `api_success > 0` 且 `sample_titles` 有真实标题——说明抓取正常，此时没推送只是因为这几篇都在去重记录里，属于正常
 
 **钉钉没收到消息？**
 点 Actions 里那次运行的日志，看报错。`errcode` 相关错误基本是 Webhook 不对或关键词不匹配。
