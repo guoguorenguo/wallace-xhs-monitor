@@ -20,7 +20,7 @@ import requests
 from playwright.sync_api import sync_playwright
 
 STATE_FILE = Path(__file__).resolve().parent / "state.json"
-CHECK_INTERVAL = 45 * 60  # strict 45-minute interval between real checks
+CHECK_INTERVAL = 30 * 60  # strict 30-minute interval between real checks
 EARLY_TOLERANCE = 60     # tolerate firing up to 1 minute early (cron drift)
 PROFILE_URL = "https://www.xiaohongshu.com/user/profile/{user_id}"
 
